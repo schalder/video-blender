@@ -20,11 +20,7 @@ try:
 except Exception:  # noqa: BLE001
     _SSL_CONTEXT = ssl.create_default_context()
 
-ROOT = Path(__file__).resolve().parent.parent
-DATA = ROOT / "data"
-LICENSE_PATH = DATA / "license.json"
-MACHINE_PATH = DATA / "machine_id.txt"
-DEV_UNLOCK = DATA / ".dev_unlock"
+from .paths import data_dir
 
 SUPABASE_URL = (
     os.environ.get("VIDEO_BLENDER_SUPABASE_URL")
@@ -42,18 +38,35 @@ DASHBOARD_URL = os.environ.get(
 )
 
 
+def _data() -> Path:
+    return data_dir()
+
+
+def _license_path() -> Path:
+    return _data() / "license.json"
+
+
+def _machine_path() -> Path:
+    return _data() / "machine_id.txt"
+
+
+def _dev_unlock_path() -> Path:
+    return _data() / ".dev_unlock"
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
 def machine_id() -> str:
-    DATA.mkdir(parents=True, exist_ok=True)
-    if MACHINE_PATH.is_file():
-        mid = MACHINE_PATH.read_text(encoding="utf-8").strip()
+    path = _machine_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file():
+        mid = path.read_text(encoding="utf-8").strip()
         if mid:
             return mid
     mid = uuid.uuid4().hex
-    MACHINE_PATH.write_text(mid, encoding="utf-8")
+    path.write_text(mid, encoding="utf-8")
     return mid
 
 
@@ -62,27 +75,29 @@ def machine_label() -> str:
 
 
 def _load() -> Optional[dict[str, Any]]:
-    if not LICENSE_PATH.is_file():
+    path = _license_path()
+    if not path.is_file():
         return None
     try:
-        return json.loads(LICENSE_PATH.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
 
 
 def _save(payload: dict[str, Any]) -> None:
-    DATA.mkdir(parents=True, exist_ok=True)
-    LICENSE_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    path = _license_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
 def clear_license() -> None:
-    LICENSE_PATH.unlink(missing_ok=True)
+    _license_path().unlink(missing_ok=True)
 
 
 def _dev_unlocked() -> bool:
     if os.environ.get("VIDEO_BLENDER_DEV_UNLOCK", "").strip() in {"1", "true", "yes"}:
         return True
-    return DEV_UNLOCK.is_file()
+    return _dev_unlock_path().is_file()
 
 
 def _token_fresh(state: dict[str, Any]) -> bool:
@@ -151,12 +166,14 @@ def activate(license_key: str) -> dict[str, Any]:
         )
         return {
             "ok": True,
+            "licensed": True,
             "message": "License activated.",
             "license": data.get("license"),
             "token_expires_at": data.get("tokenExpiresAt"),
         }
     return {
         "ok": False,
+        "licensed": False,
         "message": data.get("message") or data.get("error") or "Activation failed.",
     }
 
@@ -181,7 +198,6 @@ def status() -> dict[str, Any]:
             "machine_id": machine_id(),
         }
 
-    # Prefer online refresh; fall back to offline token window.
     online = _post(
         "validate",
         {
@@ -221,7 +237,6 @@ def status() -> dict[str, Any]:
         }
 
     if _token_fresh(state) and online.get("valid") is not False:
-        # stale response but token still in window
         return {
             "licensed": True,
             "mode": "cached",

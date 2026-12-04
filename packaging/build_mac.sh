@@ -3,7 +3,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-1.0.3}"
 DIST="$ROOT/dist"
 STAGE="$DIST/dmg-stage"
 DMG="$DIST/Video-Blender-${VERSION}-mac-arm64.dmg"
@@ -33,15 +33,21 @@ mkdir -p "$STAGE"
 rm -rf "$STAGE"/*
 cp -R "$APP" "$STAGE/"
 ln -sf /Applications "$STAGE/Applications"
+cp "$ROOT/packaging/Open Video Blender.command" "$STAGE/"
+chmod +x "$STAGE/Open Video Blender.command"
 
 # Simple readme inside the DMG
 cat > "$STAGE/Read Me.txt" <<EOF
 Video Blender ${VERSION}
 
 1. Drag Video Blender into Applications.
-2. Open it (right-click → Open the first time if macOS warns).
+2. If macOS says the app “could not be verified”:
+   • Double-click “Open Video Blender.command” in this DMG, OR
+   • System Settings → Privacy & Security → scroll to Security → Open Anyway
 3. Activate with your license key from:
    https://flagbattle.powerkits.net/dashboard.html#/video-blender
+
+Tip: click or drag a video onto “Choose or drop a clip”.
 EOF
 
 hdiutil create -volname "Video Blender" -srcfolder "$STAGE" -ov -format UDZO "$DMG"

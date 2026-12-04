@@ -10,7 +10,7 @@
       href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&family=Sora:wght@400;500;600&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/styles.css?v=fortune15" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
@@ -43,15 +43,33 @@
       <header class="brand">
         <h1 class="mark">Video Blender</h1>
         <p class="license-chip" id="license-chip" hidden>Licensed</p>
+        <nav class="mode-tabs" role="tablist" aria-label="Workspace">
+          <button type="button" class="mode-tab is-active" role="tab" aria-selected="true" data-mode="long" id="tab-long">
+            Long video
+          </button>
+          <button type="button" class="mode-tab" role="tab" aria-selected="false" data-mode="tune" id="tab-tune">
+            Tune music
+          </button>
+          <button type="button" class="mode-tab" role="tab" aria-selected="false" data-mode="sync" id="tab-sync">
+            Sync mode
+          </button>
+        </nav>
       </header>
 
-      <div class="workspace">
+      <!-- LONG VIDEO (unchanged workflow) -->
+      <div class="workspace mode-panel is-active" id="mode-long" role="tabpanel" data-mode="long">
         <section class="panel editor" aria-label="Choose clip and editor">
           <form id="form" class="form">
+            <input
+              type="file"
+              id="file-input"
+              accept="video/*,.mp4,.mov,.mkv,.m4v,.webm,.avi"
+              hidden
+            />
             <button type="button" class="drop" id="pick">
               <span class="drop-kicker">Source clip</span>
-              <span class="drop-title" id="drop-title">Choose clip on this Mac</span>
-              <span class="drop-meta" id="drop-meta">No copy · uses your file in place · MP4, MOV, MKV</span>
+              <span class="drop-title" id="drop-title">Choose or drop a clip</span>
+              <span class="drop-meta" id="drop-meta">Click to browse · or drag a video here · MP4, MOV, MKV</span>
             </button>
 
             <div class="fields">
@@ -101,11 +119,25 @@
                   name="fade"
                   type="number"
                   min="0.15"
-                  max="3"
+                  max="12"
                   step="0.05"
                   value="0.75"
                 />
-                <em>seconds · crossfade between copies</em>
+                <em>seconds · video crossfade at each loop</em>
+              </label>
+
+              <label class="field">
+                <span>Audio seam</span>
+                <input
+                  id="audio-fade"
+                  name="audio_fade"
+                  type="number"
+                  min="0.15"
+                  max="12"
+                  step="0.05"
+                  value="6"
+                />
+                <em>seconds · music blend (use ~6–10 for Suno)</em>
               </label>
             </div>
 
@@ -128,6 +160,7 @@
             <p class="status-msg" id="status-msg">Preparing…</p>
             <div class="status-actions">
               <button type="button" class="btn danger" id="cancel" hidden>Cancel</button>
+              <button type="button" class="btn ghost" id="more-info" hidden aria-expanded="false">More info</button>
             </div>
             <dl class="result" id="result" hidden></dl>
           </aside>
@@ -138,7 +171,7 @@
             <video id="preview" controls playsinline preload="metadata" hidden></video>
             <div class="preview-empty" id="preview-empty">
               <p class="preview-kicker">Preview</p>
-              <p class="preview-copy">Your clip will play here after you choose it. The finished long video appears when the job is done.</p>
+              <p class="preview-copy" id="preview-copy">Your clip will play here after you choose it. The finished long video appears when the job is done.</p>
             </div>
           </div>
           <div class="preview-footer">
@@ -164,7 +197,221 @@
           </div>
         </section>
       </div>
+
+      <!-- TUNE MUSIC -->
+      <div class="workspace mode-panel" id="mode-tune" role="tabpanel" data-mode="tune" hidden>
+        <section class="panel editor tune-editor" aria-label="Tune music">
+          <form id="tune-form" class="form">
+            <input
+              type="file"
+              id="music-input"
+              accept="audio/*,.mp3,.wav,.m4a,.aac,.flac,.ogg,.aiff"
+              hidden
+            />
+            <button type="button" class="drop" id="music-pick">
+              <span class="drop-kicker">Source music</span>
+              <span class="drop-title" id="music-drop-title">Choose or drop music</span>
+              <span class="drop-meta" id="music-drop-meta">MP3, WAV, M4A, FLAC · healing · sleep · fortune</span>
+            </button>
+
+            <div class="tune-groups" id="tune-presets" aria-label="Frequency presets"></div>
+
+            <div class="fields tune-custom-row">
+              <label class="field">
+                <span>Custom frequency</span>
+                <input
+                  id="tune-custom"
+                  type="text"
+                  placeholder="e.g. 432 · 432+528 · 432+delta:2"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <em>Overrides preset when filled · stacks with + · brainwaves: delta:2, theta:6, alpha:10</em>
+              </label>
+              <label class="field" id="fortune-overlay-field" hidden>
+                <span>Fortune overlay level</span>
+                <input
+                  id="fortune-overlay-db"
+                  type="number"
+                  min="-48"
+                  max="-18"
+                  step="1"
+                  value="-33"
+                />
+                <em>dB · exact sine layer only (−30 to −36 recommended) · music stays unchanged</em>
+              </label>
+            </div>
+            <p class="fortune-note" id="fortune-headphones-note" hidden>
+              Stereo headphones recommended for binaural Fortune presets.
+            </p>
+
+            <div class="actions">
+              <button type="submit" id="tune-run" class="btn primary" disabled>Tune music</button>
+              <p class="hint" id="tune-hint">Upload music and choose a frequency</p>
+            </div>
+          </form>
+
+          <aside class="status" id="tune-status" hidden>
+            <div class="status-head">
+              <span id="tune-status-label">Working</span>
+              <span id="tune-status-pct">0%</span>
+            </div>
+            <div class="bar" aria-hidden="true">
+              <div class="bar-fill" id="tune-bar-fill"></div>
+            </div>
+            <p class="status-msg" id="tune-status-msg">Preparing…</p>
+            <div class="status-actions">
+              <button type="button" class="btn danger" id="tune-cancel" hidden>Cancel</button>
+              <button type="button" class="btn ghost" id="tune-more-info" hidden aria-expanded="false">More info</button>
+            </div>
+            <dl class="result" id="tune-result" hidden></dl>
+          </aside>
+        </section>
+
+        <section class="panel preview" aria-label="Music preview">
+          <div class="preview-frame audio-frame" id="music-preview-frame">
+            <audio id="music-preview" controls preload="metadata" hidden></audio>
+            <div class="preview-empty" id="music-preview-empty">
+              <p class="preview-kicker">Listen</p>
+              <p class="preview-copy" id="music-preview-copy">
+                Your music will play here after upload. Tuned output appears when the job finishes — built for sleep, meditation, and healing sessions.
+              </p>
+            </div>
+          </div>
+          <div class="preview-footer">
+            <p class="preview-caption" id="music-preview-caption">No music loaded</p>
+            <div class="finder-grid">
+              <div class="finder-col">
+                <button type="button" class="btn ghost" id="open-music-input-folder">Open input folder</button>
+                <button type="button" class="btn ghost" id="open-music-input-file">Open input file</button>
+              </div>
+              <div class="finder-col">
+                <button type="button" class="btn ghost" id="open-music-output-folder">Open output folder</button>
+                <button type="button" class="btn ghost" id="open-music-output-file">Open tuned file</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- SYNC MODE -->
+      <div class="workspace mode-panel" id="mode-sync" role="tabpanel" data-mode="sync" hidden>
+        <section class="panel editor sync-editor" aria-label="Sync mode">
+          <p class="tune-intro">
+            Loop short clips smoothly over a music track.
+          </p>
+          <form id="sync-form" class="form">
+            <input type="file" id="sync-music-input" accept="audio/*,.mp3,.wav,.m4a,.aac,.flac,.ogg" hidden />
+            <input type="file" id="sync-clip-input" accept="video/*,.mp4,.mov,.mkv,.m4v,.webm,.avi" multiple hidden />
+
+            <button type="button" class="drop" id="sync-music-pick">
+              <span class="drop-kicker">Music track</span>
+              <span class="drop-title" id="sync-music-title">Choose or drop music</span>
+              <span class="drop-meta" id="sync-music-meta">MP3, WAV, M4A · final video length follows this (single clip)</span>
+            </button>
+
+            <button type="button" class="drop" id="sync-clip-pick">
+              <span class="drop-kicker">Video clips</span>
+              <span class="drop-title" id="sync-clip-title">Add one or more clips</span>
+              <span class="drop-meta" id="sync-clip-meta">Click to add · drag clips here · sequence order = add order</span>
+            </button>
+
+            <div class="sync-clip-list" id="sync-clip-list" hidden></div>
+
+            <div class="fields">
+              <label class="field">
+                <span>Loop mode</span>
+                <select id="sync-loop-mode">
+                  <option value="blend">Smooth edge blend</option>
+                  <option value="pingpong" selected>Ping-pong (seamless)</option>
+                </select>
+              </label>
+              <label class="check-row" id="sync-mirror-row">
+                <input type="checkbox" id="sync-mirror" />
+                <span>Mirror clips</span>
+              </label>
+              <label class="field" id="sync-fade-field">
+                <span>Edge blend</span>
+                <input id="sync-fade" type="number" min="0.35" max="2.5" step="0.05" value="1.25" />
+                <em>seconds · longer = smoother seam</em>
+              </label>
+            </div>
+
+            <div class="actions">
+              <button type="submit" id="sync-run" class="btn primary" disabled>Generate sync video</button>
+              <p class="hint" id="sync-hint">Add music and at least one clip</p>
+            </div>
+          </form>
+
+          <aside class="status" id="sync-status" hidden>
+            <div class="status-head">
+              <span id="sync-status-label">Working</span>
+              <span id="sync-status-pct">0%</span>
+            </div>
+            <div class="bar" aria-hidden="true">
+              <div class="bar-fill" id="sync-bar-fill"></div>
+            </div>
+            <p class="status-msg" id="sync-status-msg">Preparing…</p>
+            <div class="status-actions">
+              <button type="button" class="btn danger" id="sync-cancel" hidden>Cancel</button>
+              <button type="button" class="btn ghost" id="sync-more-info" hidden aria-expanded="false">More info</button>
+            </div>
+            <dl class="result" id="sync-result" hidden></dl>
+          </aside>
+        </section>
+
+        <section class="panel preview" aria-label="Sync preview">
+          <div class="preview-frame" id="sync-preview-frame">
+            <video id="sync-preview" controls playsinline preload="metadata" hidden></video>
+            <div class="preview-empty" id="sync-preview-empty">
+              <p class="preview-kicker">Preview</p>
+              <p class="preview-copy" id="sync-preview-copy">
+                Your sync video preview appears here when generation finishes — looped clips, music bed, 4K badge top-left.
+              </p>
+            </div>
+          </div>
+          <div class="preview-footer">
+            <p class="preview-caption" id="sync-preview-caption">No sync video yet</p>
+            <div class="finder-grid">
+              <div class="finder-col">
+                <button type="button" class="btn ghost" id="open-sync-input-folder">Open input folder</button>
+                <button type="button" class="btn ghost" id="open-sync-input-file">Open last clip</button>
+              </div>
+              <div class="finder-col">
+                <button type="button" class="btn ghost" id="open-sync-output-folder">Open output folder</button>
+                <button type="button" class="btn ghost" id="open-sync-output-file">Open sync video</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="overlay-block sync-overlay-side" data-overlay-root="sync">
+            <label class="check-row">
+              <input type="checkbox" id="sync-badge" checked />
+              <span>4K ULTRA HD badge</span>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" id="sync-wm" checked />
+              <span>Vertical watermark</span>
+            </label>
+            <label class="field wm-field" id="sync-wm-field">
+              <span>Watermark text</span>
+              <input type="text" id="sync-wm-text" maxlength="80" value="Video Blender" placeholder="Your channel or brand text" autocomplete="off" />
+              <em>Soft vertical text on the right edge · entire runtime · edit anytime</em>
+            </label>
+            <div class="lt-head">
+              <span>Lower thirds</span>
+              <em>First appears at 5 seconds · presets below</em>
+            </div>
+            <div class="lt-presets" id="sync-lt-presets">
+              <button type="button" class="btn ghost lt-preset" data-lt-preset="subscribe">Subscribe</button>
+              <button type="button" class="btn ghost lt-preset" data-lt-preset="bell">Click the bell</button>
+            </div>
+            <div class="lt-list" id="sync-lt-list"></div>
+            <button type="button" class="btn ghost lt-add" id="sync-lt-add">Add lower third</button>
+          </div>
+        </section>
+      </div>
     </div>
-    <script src="/app.js"></script>
+    <script src="/app.js?v=fortune15"></script>
   </body>
 </html>

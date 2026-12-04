@@ -18,20 +18,81 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 WIDTH = 1920
 HEIGHT = 1080
 DEFAULT_FADE = 0.75
+DEFAULT_AUDIO_FADE = 6.0  # Long-tab music/Suno seam (seconds)
 MIN_FADE = 0.15
+MAX_FADE = 2.5  # Sync smooth-blend UI only
+MAX_LONG_FADE = 12.0  # Long video: allow longer audio/video seams
 WORKER_THREADS = max(2, min(6, (os.cpu_count() or 8) // 2))
 NICE_DELTA = 12
+IS_WIN = sys.platform == "win32"
+
+APP_NAME = "Video Blender"
+APP_VERSION = "1.0.16"
+APP_META_ENCODER = f"{APP_NAME} {APP_VERSION}"
+
+LOOP_MODES = ("blend", "pingpong")
+DEFAULT_LOOP_MODE = "pingpong"
+
+
+def branding_metadata_args(*, has_video: bool = True, has_audio: bool = True) -> list[str]:
+    """Stamp exports as Video Blender (not raw FFmpeg/Lavf identity)."""
+    args = [
+        "-metadata",
+        f"encoder={APP_META_ENCODER}",
+        "-metadata",
+        f"encoding_tool={APP_META_ENCODER}",
+        "-metadata",
+        f"software={APP_META_ENCODER}",
+        "-metadata",
+        f"comment=Created with {APP_NAME}",
+        "-metadata",
+        f"artist={APP_NAME}",
+    ]
+    if has_video:
+        args += [
+            "-metadata:s:v:0",
+            f"encoder={APP_META_ENCODER}",
+            "-metadata:s:v:0",
+            "handler_name=Video Blender Video",
+        ]
+    if has_audio:
+        args += [
+            "-metadata:s:a:0",
+            f"encoder={APP_META_ENCODER}",
+            "-metadata:s:a:0",
+            "handler_name=Video Blender Audio",
+        ]
+    return args
+
+
+def normalize_loop_mode(raw: Any) -> str:
+    mode = str(raw or DEFAULT_LOOP_MODE).strip().lower().replace("-", "").replace("_", "")
+    if mode in {"pingpong", "pingpongloop", "boomerang"}:
+        return "pingpong"
+    if mode in {"blend", "edge", "edgeblend", "crossfade", "smooth"}:
+        return "blend"
+    return DEFAULT_LOOP_MODE
 
 ProgressCb = Callable[[float, str], None]
+
+
+def _subprocess_kwargs(**extra: Any) -> dict[str, Any]:
+    """Windows GUI (pythonw) needs CREATE_NO_WINDOW or ffmpeg child processes hang."""
+    kwargs: dict[str, Any] = dict(extra)
+    if IS_WIN:
+        kwargs["creationflags"] = kwargs.get("creationflags", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        kwargs.setdefault("stdin", subprocess.DEVNULL)
+    return kwargs
 
 
 class BlenderError(Exception):
@@ -54,7 +115,10 @@ class CancelToken:
             proc = self._proc
         if proc and proc.poll() is None:
             try:
-                proc.send_signal(signal.SIGTERM)
+                if IS_WIN:
+                    proc.terminate()
+                else:
+                    proc.send_signal(signal.SIGTERM)
             except OSError:
                 pass
             try:
@@ -113,7 +177,7 @@ def _which_ffmpeg() -> str:
     )
     for candidate in candidates:
         path = shutil.which(candidate) if candidate == "ffmpeg" else candidate
-        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+        if path and os.path.isfile(path) and (IS_WIN or os.access(path, os.X_OK)):
             return path
     raise BlenderError("FFmpeg not found. Reinstall Video Blender or run: brew install ffmpeg")
 
@@ -135,7 +199,7 @@ def _which_ffprobe() -> str:
     )
     for candidate in candidates:
         path = shutil.which(candidate) if candidate == "ffprobe" else candidate
-        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+        if path and os.path.isfile(path) and (IS_WIN or os.access(path, os.X_OK)):
             return path
     raise BlenderError("ffprobe not found. Reinstall Video Blender or run: brew install ffmpeg")
 
@@ -164,7 +228,7 @@ def probe(path: str | Path) -> ProbeInfo:
         path,
     ]
     try:
-        raw = subprocess.check_output(cmd, text=True)
+        raw = subprocess.check_output(cmd, text=True, **_subprocess_kwargs())
     except subprocess.CalledProcessError as exc:
         raise BlenderError(f"Could not read video: {path}") from exc
 
@@ -205,12 +269,28 @@ def _parse_fps(rate: str) -> float:
         return 30.0
 
 
-def choose_fade(clip_dur: float, requested: float = DEFAULT_FADE) -> float:
-    max_fade = max(MIN_FADE, clip_dur * 0.25)
+def choose_fade(clip_dur: float, requested: float = DEFAULT_FADE, *, ceiling: float | None = None) -> float:
+    # Allow longer seams on Long (Suno); Sync still passes a low ceiling via choose_blend_fade.
+    hard_cap = ceiling if ceiling is not None else max(MAX_FADE, MAX_LONG_FADE)
+    max_fade = max(MIN_FADE, min(hard_cap, clip_dur * 0.35))
     fade = min(requested, max_fade)
     if clip_dur <= fade * 2.2:
         fade = max(MIN_FADE, clip_dur * 0.12)
     return round(fade, 3)
+
+
+def choose_blend_fade(
+    clip_dur: float,
+    requested: float = DEFAULT_FADE,
+    *,
+    max_fade: float = MAX_FADE,
+) -> float:
+    """Fade for CapCut-style blend: needs room for middle between two fade windows."""
+    fade = choose_fade(clip_dur, requested, ceiling=max_fade)
+    fade = min(fade, max_fade)
+    # middle = d - 2c must stay positive
+    max_c = max(MIN_FADE, (clip_dur - 0.15) / 2.4)
+    return round(min(fade, max_c), 3)
 
 
 def copies_needed(clip_dur: float, target: float, fade: float = 0.0) -> int:
@@ -219,6 +299,15 @@ def copies_needed(clip_dur: float, target: float, fade: float = 0.0) -> int:
     if target <= clip_dur:
         return 1
     return max(1, int(math.ceil(target / clip_dur)))
+
+
+def copies_needed_with_open(open_dur: float, unit_dur: float, target: float) -> int:
+    """Units after a one-time cold-open so open + N*unit covers target."""
+    if unit_dur <= 0.01:
+        return 1
+    if target <= open_dur + 0.05:
+        return 0
+    return max(1, int(math.ceil((target - open_dur) / unit_dur)))
 
 
 def _estimate_bytes(target_seconds: float) -> int:
@@ -281,6 +370,7 @@ def _encoder_args(has_audio: bool, *, soft: bool = False) -> list[str]:
         args += ["-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2"]
     else:
         args += ["-an"]
+    args += branding_metadata_args(has_video=True, has_audio=has_audio)
     return args
 
 
@@ -292,8 +382,15 @@ def _nice_worker() -> None:
 
 
 def _supports_videotoolbox() -> bool:
+    if IS_WIN or sys.platform != "darwin":
+        return False
     try:
-        out = subprocess.check_output([get_ffmpeg(), "-hide_banner", "-encoders"], text=True, stderr=subprocess.STDOUT)
+        out = subprocess.check_output(
+            [get_ffmpeg(), "-hide_banner", "-encoders"],
+            text=True,
+            stderr=subprocess.STDOUT,
+            **_subprocess_kwargs(),
+        )
         return "h264_videotoolbox" in out
     except Exception:
         return False
@@ -308,7 +405,7 @@ def _prefer_soft_encoder() -> None:
 
 
 def _hwaccel_prefix(soft: bool) -> list[str]:
-    if soft:
+    if soft or not USE_VTB:
         return []
     return ["-hwaccel", "videotoolbox"]
 
@@ -325,14 +422,15 @@ def _run_ffmpeg(
         cancel.check()
     if "-threads" not in cmd:
         cmd = [cmd[0], *_thread_args(), *cmd[1:]]
-    proc = subprocess.Popen(
-        cmd,
+    popen_kwargs = _subprocess_kwargs(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
-        preexec_fn=_nice_worker,
     )
+    if not IS_WIN:
+        popen_kwargs["preexec_fn"] = _nice_worker
+    proc = subprocess.Popen(cmd, **popen_kwargs)
     if cancel:
         cancel.attach(proc)
     assert proc.stdout is not None
@@ -417,11 +515,17 @@ def _run_ffmpeg_with_fallback(
         )
 
 
-def _scale_chain(label_in: str = "0:v", label_out: str = "vfull") -> str:
+def _scale_chain(
+    label_in: str = "0:v",
+    label_out: str = "vfull",
+    *,
+    mirror: bool = False,
+) -> str:
     """1080p cover crop @ 30fps — single shared prep for all paths."""
+    flip = "hflip," if mirror else ""
     return (
         f"[{label_in}]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
-        f"crop={WIDTH}:{HEIGHT},setsar=1,fps=30,format=yuv420p,setpts=PTS-STARTPTS[{label_out}]"
+        f"crop={WIDTH}:{HEIGHT},{flip}setsar=1,fps=30,format=yuv420p,setpts=PTS-STARTPTS[{label_out}]"
     )
 
 
@@ -481,7 +585,147 @@ def _fit_scaled(
     return probe(dest)
 
 
-def _make_loopable_one_pass(
+def _make_capcut_edge_blend(
+    src: Path,
+    unit_dest: Path,
+    open_dest: Path,
+    clip_dur: float,
+    fade: float,
+    has_audio: bool,
+    on_progress: Optional[ProgressCb],
+    cancel: Optional[CancelToken] = None,
+    *,
+    audio_fade: Optional[float] = None,
+    max_fade: float = MAX_FADE,
+    mirror: bool = False,
+    label: str = "Building loop unit (smooth edge blend)",
+) -> tuple[ProbeInfo, ProbeInfo]:
+    """CapCut-style seamless blend parts (opacity crossfade, no slide).
+
+    Writes:
+      • open  — first C seconds (cold open so the export still starts at t=0)
+      • unit  — middle (C → D−C) + crossfade(tail, head), length D−C
+
+    Unit start and end both land on ~frame C, so stream-copy joins stay continuous.
+    Final stitch: open + unit×N (see `_fast_concat` lead=).
+
+    C is max(video fade, audio fade) so picture and sound share one seam length
+    (keeps A/V locked while allowing a longer music blend for Suno beds).
+    """
+    if cancel:
+        cancel.check()
+    if on_progress:
+        on_progress(8, label)
+
+    d = clip_dur
+    video_req = float(fade)
+    audio_req = float(audio_fade) if audio_fade is not None else video_req
+    # Shared structural seam — longer of the two so both joins feel natural
+    c = choose_blend_fade(d, max(video_req, audio_req), max_fade=max_fade)
+    mid0 = c
+    mid1 = max(mid0 + 0.05, d - c)
+    unit_hint = max(0.2, d - c)
+    vprep = _scale_chain("0:v", "vfull", mirror=mirror)
+
+    # open = 0..C | middle = C..D-C | tail = D-C..D | head = 0..C
+    # xfade(tail,head) then concat(middle, xfade) → unit ends on head≈C
+    # qsin acrossfade ≈ equal-power; smoother than tri for melodic Suno beds
+    if has_audio:
+        fc = (
+            f"{vprep};"
+            f"[vfull]split=4[vo][vm][vt][vh];"
+            f"[vo]trim=0:{c:.3f},setpts=PTS-STARTPTS[vopen];"
+            f"[vm]trim={mid0:.3f}:{mid1:.3f},setpts=PTS-STARTPTS[vmiddle];"
+            f"[vt]trim={mid1:.3f}:{d:.3f},setpts=PTS-STARTPTS[vtail];"
+            f"[vh]trim=0:{c:.3f},setpts=PTS-STARTPTS[vhead];"
+            f"[vtail][vhead]xfade=transition=fade:duration={c:.3f}:offset=0[vfade];"
+            f"[vmiddle][vfade]concat=n=2:v=1:a=0[vout];"
+            f"[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"asetpts=PTS-STARTPTS,asplit=4[ao][am][at][ah];"
+            f"[ao]atrim=0:{c:.3f},asetpts=PTS-STARTPTS[aopen];"
+            f"[am]atrim={mid0:.3f}:{mid1:.3f},asetpts=PTS-STARTPTS[amiddle];"
+            f"[at]atrim={mid1:.3f}:{d:.3f},asetpts=PTS-STARTPTS[atail];"
+            f"[ah]atrim=0:{c:.3f},asetpts=PTS-STARTPTS[ahead];"
+            f"[atail][ahead]acrossfade=d={c:.3f}:c1=qsin:c2=qsin[afade];"
+            f"[amiddle][afade]concat=n=2:v=0:a=1[aout]"
+        )
+        # Two outputs from one encode
+        def build(soft: bool) -> list[str]:
+            return [
+                get_ffmpeg(),
+                "-y",
+                "-hide_banner",
+                "-progress",
+                "pipe:1",
+                "-nostats",
+                *_hwaccel_prefix(soft),
+                "-i",
+                str(src),
+                "-filter_complex",
+                fc,
+                "-map",
+                "[vopen]",
+                "-map",
+                "[aopen]",
+                *_encoder_args(True, soft=soft),
+                str(open_dest),
+                "-map",
+                "[vout]",
+                "-map",
+                "[aout]",
+                *_encoder_args(True, soft=soft),
+                str(unit_dest),
+            ]
+    else:
+        fc = (
+            f"{vprep};"
+            f"[vfull]split=4[vo][vm][vt][vh];"
+            f"[vo]trim=0:{c:.3f},setpts=PTS-STARTPTS[vopen];"
+            f"[vm]trim={mid0:.3f}:{mid1:.3f},setpts=PTS-STARTPTS[vmiddle];"
+            f"[vt]trim={mid1:.3f}:{d:.3f},setpts=PTS-STARTPTS[vtail];"
+            f"[vh]trim=0:{c:.3f},setpts=PTS-STARTPTS[vhead];"
+            f"[vtail][vhead]xfade=transition=fade:duration={c:.3f}:offset=0[vfade];"
+            f"[vmiddle][vfade]concat=n=2:v=1:a=0[vout]"
+        )
+
+        def build(soft: bool) -> list[str]:
+            return [
+                get_ffmpeg(),
+                "-y",
+                "-hide_banner",
+                "-progress",
+                "pipe:1",
+                "-nostats",
+                *_hwaccel_prefix(soft),
+                "-i",
+                str(src),
+                "-filter_complex",
+                fc,
+                "-map",
+                "[vopen]",
+                *_encoder_args(False, soft=soft),
+                str(open_dest),
+                "-map",
+                "[vout]",
+                *_encoder_args(False, soft=soft),
+                str(unit_dest),
+            ]
+
+    def wrapped(pct: float, _l: str) -> None:
+        if on_progress:
+            on_progress(8 + (pct / 100) * 52, label)
+
+    _run_ffmpeg_with_fallback(
+        build,
+        duration_hint=unit_hint,
+        on_progress=wrapped,
+        label=label,
+        cancel=cancel,
+    )
+    return probe(unit_dest), probe(open_dest)
+
+
+def _make_classic_edge_loopable(
     src: Path,
     dest: Path,
     clip_dur: float,
@@ -489,49 +733,98 @@ def _make_loopable_one_pass(
     has_audio: bool,
     on_progress: Optional[ProgressCb],
     cancel: Optional[CancelToken] = None,
-) -> ProbeInfo:
-    """
-    ONE encode: 4K/any → 1080p30 + edge-out/edge-in bake.
+    *,
+    audio_fade: Optional[float] = None,
+    open_dest: Optional[Path] = None,
+) -> tuple[ProbeInfo, Path]:
+    """Long path CapCut blend — returns (unit_info, open_path)."""
+    open_path = open_dest or dest.with_name(dest.stem + "__open.mp4")
+    unit_info, _open_info = _make_capcut_edge_blend(
+        src,
+        dest,
+        open_path,
+        clip_dur,
+        fade,
+        has_audio,
+        on_progress,
+        cancel=cancel,
+        audio_fade=audio_fade,
+        max_fade=MAX_LONG_FADE,
+        mirror=False,
+        label="Building loop unit (1080p + edge blend)",
+    )
+    return unit_info, open_path
 
-    Avoids the old double pass (normalize, then bake).
-    """
+
+def _make_blend_loopable(
+    src: Path,
+    dest: Path,
+    clip_dur: float,
+    fade: float,
+    has_audio: bool,
+    on_progress: Optional[ProgressCb],
+    cancel: Optional[CancelToken] = None,
+    *,
+    mirror: bool = False,
+    open_dest: Optional[Path] = None,
+) -> tuple[ProbeInfo, Path]:
+    """Sync CapCut blend — returns (unit_info, open_path)."""
+    open_path = open_dest or dest.with_name(dest.stem + "__open.mp4")
+    unit_info, _open_info = _make_capcut_edge_blend(
+        src,
+        dest,
+        open_path,
+        clip_dur,
+        fade,
+        has_audio,
+        on_progress,
+        cancel=cancel,
+        mirror=mirror,
+        label="Building loop unit (smooth edge blend)",
+    )
+    return unit_info, open_path
+
+
+def _make_pingpong_loopable(
+    src: Path,
+    dest: Path,
+    clip_dur: float,
+    has_audio: bool,
+    on_progress: Optional[ProgressCb],
+    cancel: Optional[CancelToken] = None,
+    *,
+    mirror: bool = False,
+) -> ProbeInfo:
+    """1080p30 forward→reverse unit so joins land on matching frames."""
     if cancel:
         cancel.check()
     if on_progress:
-        on_progress(8, "Building loop unit (1080p + edge blend)")
+        on_progress(8, "Building loop unit (ping-pong)")
 
     d = clip_dur
-    c = fade
-    body = max(0.05, d - c)
-
-    # Scale once, then split for body / tail→head crossfade
-    vprep = _scale_chain("0:v", "vfull")
+    vprep = _scale_chain("0:v", "vfull", mirror=mirror)
+    # Drop duplicated turnaround frame so the apex isn't held twice
     if has_audio:
         fc = (
             f"{vprep};"
-            f"[vfull]split=3[vs0][vs1][vs2];"
-            f"[vs0]trim=0:{body:.3f},setpts=PTS-STARTPTS[vbegin];"
-            f"[vs1]trim={body:.3f}:{d:.3f},setpts=PTS-STARTPTS[vtail];"
-            f"[vs2]trim=0:{c:.3f},setpts=PTS-STARTPTS[vhead];"
-            f"[vtail][vhead]xfade=transition=fade:duration={c:.3f}:offset=0[vfade];"
+            f"[vfull]split=2[vf][vr];"
+            f"[vf]setpts=PTS-STARTPTS[vfwd];"
+            f"[vr]reverse,trim=start_frame=1,setpts=PTS-STARTPTS[vrev];"
+            f"[vfwd][vrev]concat=n=2:v=1:a=0[vout];"
             f"[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"asetpts=PTS-STARTPTS,asplit=3[as0][as1][as2];"
-            f"[as0]atrim=0:{body:.3f},asetpts=PTS-STARTPTS[abegin];"
-            f"[as1]atrim={body:.3f}:{d:.3f},asetpts=PTS-STARTPTS[atail];"
-            f"[as2]atrim=0:{c:.3f},asetpts=PTS-STARTPTS[ahead];"
-            f"[atail][ahead]acrossfade=d={c:.3f}:c1=tri:c2=tri[afade];"
-            f"[vbegin][abegin][vfade][afade]concat=n=2:v=1:a=1[vout][aout]"
+            f"asetpts=PTS-STARTPTS,asplit=2[af][ar];"
+            f"[af]asetpts=PTS-STARTPTS[afwd];"
+            f"[ar]areverse,atrim=start=0.033,asetpts=PTS-STARTPTS[arev];"
+            f"[afwd][arev]concat=n=2:v=0:a=1[aout]"
         )
         maps = ["-map", "[vout]", "-map", "[aout]"]
     else:
         fc = (
             f"{vprep};"
-            f"[vfull]split=3[vs0][vs1][vs2];"
-            f"[vs0]trim=0:{body:.3f},setpts=PTS-STARTPTS[vbegin];"
-            f"[vs1]trim={body:.3f}:{d:.3f},setpts=PTS-STARTPTS[vtail];"
-            f"[vs2]trim=0:{c:.3f},setpts=PTS-STARTPTS[vhead];"
-            f"[vtail][vhead]xfade=transition=fade:duration={c:.3f}:offset=0[vfade];"
-            f"[vbegin][vfade]concat=n=2:v=1:a=0[vout]"
+            f"[vfull]split=2[vf][vr];"
+            f"[vf]setpts=PTS-STARTPTS[vfwd];"
+            f"[vr]reverse,trim=start_frame=1,setpts=PTS-STARTPTS[vrev];"
+            f"[vfwd][vrev]concat=n=2:v=1:a=0[vout]"
         )
         maps = ["-map", "[vout]"]
 
@@ -559,18 +852,134 @@ def _make_loopable_one_pass(
 
     _run_ffmpeg_with_fallback(
         build,
-        duration_hint=d,
+        duration_hint=max(0.5, d * 2 - 0.05),
         on_progress=wrapped,
-        label="Building loop unit",
+        label="Building ping-pong unit",
         cancel=cancel,
     )
     return probe(dest)
+
+
+def _make_loopable_one_pass(
+    src: Path,
+    dest: Path,
+    clip_dur: float,
+    fade: float,
+    has_audio: bool,
+    on_progress: Optional[ProgressCb],
+    cancel: Optional[CancelToken] = None,
+    loop_mode: str = DEFAULT_LOOP_MODE,
+    *,
+    mirror: bool = False,
+    open_dest: Optional[Path] = None,
+) -> tuple[ProbeInfo, Optional[Path]]:
+    """Build loop parts. Returns (unit_probe, open_path|None).
+
+    Blend mode also writes a cold-open file (first C seconds). Ping-pong has no open.
+    """
+    mode = normalize_loop_mode(loop_mode)
+    if mode == "pingpong":
+        info = _make_pingpong_loopable(
+            src, dest, clip_dur, has_audio, on_progress, cancel=cancel, mirror=mirror
+        )
+        return info, None
+    unit_info, open_path = _make_blend_loopable(
+        src,
+        dest,
+        clip_dur,
+        fade,
+        has_audio,
+        on_progress,
+        cancel=cancel,
+        mirror=mirror,
+        open_dest=open_dest,
+    )
+    return unit_info, open_path
 
 
 def _concat_path_line(path: Path) -> str:
     # ffmpeg concat demuxer: quote and escape single quotes
     text = str(path.resolve()).replace("'", r"'\''")
     return f"file '{text}'\n"
+
+
+def mp4_has_faststart(path: Path) -> bool:
+    """True when the moov atom appears before mdat (Finder/QuickTime can show frame 0)."""
+    path = Path(path)
+    if not path.is_file():
+        return False
+    with path.open("rb") as fh:
+        head = fh.read(8_000_000)
+    i = 0
+    while i + 8 <= len(head):
+        size = int.from_bytes(head[i : i + 4], "big")
+        typ = head[i + 4 : i + 8]
+        if size == 1 and i + 16 <= len(head):
+            size = int.from_bytes(head[i + 8 : i + 16], "big")
+            hdr = 16
+        else:
+            hdr = 8
+        if size < hdr:
+            break
+        if typ == b"moov":
+            return True
+        if typ == b"mdat":
+            return False
+        i += size
+    return False
+
+
+def ensure_faststart(
+    path: Path,
+    *,
+    has_audio: bool = True,
+    on_progress: Optional[ProgressCb] = None,
+    cancel: Optional[CancelToken] = None,
+) -> None:
+    """Remux so moov is at the front — fixes blank preview before Play."""
+    path = Path(path)
+    if not path.is_file():
+        return
+    if mp4_has_faststart(path):
+        return
+    if cancel:
+        cancel.check()
+    if on_progress:
+        on_progress(97, "Optimizing for preview")
+
+    tmp = path.with_name(path.stem + ".__fs__.mp4")
+    cmd = [
+        get_ffmpeg(),
+        "-y",
+        "-hide_banner",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        "-i",
+        str(path),
+        "-map",
+        "0",
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        *branding_metadata_args(has_video=True, has_audio=has_audio),
+        str(tmp),
+    ]
+    try:
+        _run_ffmpeg(
+            cmd,
+            duration_hint=4.0,
+            on_progress=(
+                (lambda pct, _l: on_progress(97 + pct * 0.02, "Optimizing for preview") if on_progress else None)
+            ),
+            label="Optimizing for preview",
+            cancel=cancel,
+        )
+        tmp.replace(path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _fast_concat(
@@ -582,8 +991,13 @@ def _fast_concat(
     has_audio: bool,
     on_progress: Optional[ProgressCb],
     cancel: Optional[CancelToken] = None,
+    *,
+    lead: Optional[Path] = None,
 ) -> None:
-    """Repeat the loopable unit with stream-copy — CapCut-like speed."""
+    """Repeat the loopable unit with stream-copy — CapCut-like speed.
+
+    Optional `lead` is prepended once (cold open for CapCut edge blend).
+    """
     if cancel:
         cancel.check()
     if on_progress:
@@ -591,10 +1005,13 @@ def _fast_concat(
 
     list_file = work / "concat.txt"
     with list_file.open("w", encoding="utf-8") as fh:
-        for _ in range(copies):
+        if lead is not None and Path(lead).is_file():
+            fh.write(_concat_path_line(Path(lead)))
+        for _ in range(max(0, copies)):
             fh.write(_concat_path_line(loopable))
 
     def try_copy() -> None:
+        # Plain stream-copy — original CapCut-speed Long stitch (no remux flags).
         cmd = [
             get_ffmpeg(),
             "-y",
@@ -675,13 +1092,15 @@ def blend_to_length(
     target_seconds: float,
     *,
     fade_seconds: float = DEFAULT_FADE,
+    audio_fade_seconds: float = DEFAULT_AUDIO_FADE,
     on_progress: Optional[ProgressCb] = None,
     cancel: Optional[CancelToken] = None,
 ) -> dict:
     """
     Build a long-form 1080p MP4 by looping `source` to `target_seconds`.
 
-    Fast path: bake edge blends into one unit, then stream-copy concat.
+    Original Long path only: classic forward edge blend → stream-copy concat.
+    Ping-pong / overlays / watermark belong on Sync — never here.
     """
     source = Path(source)
     output = Path(output)
@@ -694,7 +1113,9 @@ def blend_to_length(
 
     output.parent.mkdir(parents=True, exist_ok=True)
     info = probe(source)
-    fade = choose_fade(info.duration, fade_seconds)
+    fade = choose_fade(info.duration, fade_seconds, ceiling=MAX_LONG_FADE)
+    audio_fade = choose_fade(info.duration, audio_fade_seconds, ceiling=MAX_LONG_FADE)
+    seam = choose_blend_fade(info.duration, max(fade, audio_fade), max_fade=MAX_LONG_FADE)
 
     if cancel:
         cancel.check()
@@ -707,26 +1128,44 @@ def blend_to_length(
     with tempfile.TemporaryDirectory(prefix="videoblender_", dir=str(work_root)) as tmp:
         work = Path(tmp)
         clip_dur = info.duration
-        fade = choose_fade(clip_dur, fade_seconds)
+        fade = choose_fade(clip_dur, fade_seconds, ceiling=MAX_LONG_FADE)
+        audio_fade = choose_fade(clip_dur, audio_fade_seconds, ceiling=MAX_LONG_FADE)
+        seam = choose_blend_fade(clip_dur, max(fade, audio_fade), max_fade=MAX_LONG_FADE)
         has_audio = info.has_audio
 
         if cancel:
             cancel.check()
 
         if target_seconds <= clip_dur + 0.05:
-            # One pass: scale + trim (no loop seams needed)
             _fit_scaled(source, output, target_seconds, has_audio, on_progress, cancel=cancel)
             n = 1
         else:
-            # One pass: scale to 1080p30 + bake edge blend, then stream-copy stitch
             loopable = work / "loopable.mp4"
-            loop_info = _make_loopable_one_pass(
-                source, loopable, clip_dur, fade, has_audio, on_progress, cancel=cancel
+            open_clip = work / "loopable__open.mp4"
+            loop_info, open_path = _make_classic_edge_loopable(
+                source,
+                loopable,
+                clip_dur,
+                fade,
+                has_audio,
+                on_progress,
+                cancel=cancel,
+                audio_fade=audio_fade,
+                open_dest=open_clip,
             )
             unit = loop_info.duration
-            n = copies_needed(unit, target_seconds)
+            open_dur = probe(open_path).duration
+            n = copies_needed_with_open(open_dur, unit, target_seconds)
             _fast_concat(
-                loopable, n, target_seconds, output, work, has_audio, on_progress, cancel=cancel
+                loopable,
+                n,
+                target_seconds,
+                output,
+                work,
+                has_audio,
+                on_progress,
+                cancel=cancel,
+                lead=open_path,
             )
 
         if cancel:
@@ -742,7 +1181,8 @@ def blend_to_length(
         "target_duration": target_seconds,
         "output_duration": round(final.duration, 3),
         "copies": n,
-        "fade_seconds": fade,
+        "fade_seconds": seam,
+        "audio_fade_seconds": seam,
         "width": final.width,
         "height": final.height,
         "fps": final.fps,

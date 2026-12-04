@@ -7,6 +7,8 @@ from pathlib import Path
 ROOT = Path(SPECPATH).resolve().parent
 BIN = ROOT / "packaging" / "bin"
 FRONTEND = ROOT / "frontend"
+ICON_ICNS = ROOT / "packaging" / "icons" / "VideoBlender.icns"
+ICON_ICO = ROOT / "packaging" / "icons" / "VideoBlender.ico"
 
 datas = [
     (str(FRONTEND), "frontend"),
@@ -31,6 +33,21 @@ hiddenimports = [
     "uvicorn.lifespan.on",
     "email.mime.text",
     "certifi",
+    "webview",
+    "webview.platforms.cocoa",
+    "webview.platforms.edgechromium",
+    "webview.platforms.winforms",
+    # App modules (some are imported lazily inside handlers)
+    "backend",
+    "backend.main",
+    "backend.blender",
+    "backend.paths",
+    "backend.license",
+    "backend.sync",
+    "backend.overlays",
+    "backend.tuner",
+    "backend.fortune_engine",
+    "backend.freq_validate",
 ]
 
 a = Analysis(
@@ -48,11 +65,7 @@ a = Analysis(
 
 pyz = PYZ(a.pure)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    [],
-    exclude_binaries=True,
+exe_kwargs = dict(
     name="Video Blender",
     debug=False,
     bootloader_ignore_signals=False,
@@ -64,6 +77,16 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+)
+if ICON_ICO.is_file():
+    exe_kwargs["icon"] = str(ICON_ICO)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    **exe_kwargs,
 )
 
 coll = COLLECT(
@@ -80,13 +103,13 @@ if sys.platform == "darwin":
     app = BUNDLE(
         coll,
         name="Video Blender.app",
-        icon=None,
+        icon=str(ICON_ICNS) if ICON_ICNS.is_file() else None,
         bundle_identifier="net.powerkits.videoblender",
         info_plist={
             "CFBundleName": "Video Blender",
             "CFBundleDisplayName": "Video Blender",
-            "CFBundleShortVersionString": "1.0.0",
-            "CFBundleVersion": "1.0.0",
+            "CFBundleShortVersionString": "1.0.16",
+            "CFBundleVersion": "1.0.16",
             "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": "12.0",
             "NSAppleEventsUsageDescription": "Video Blender needs AppleEvents to open the file picker.",

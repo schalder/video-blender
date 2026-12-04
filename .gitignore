@@ -15,5 +15,7 @@ data/.dev_unlock
 build/
 dist/
 packaging/bin/
+bin/
 *.spec.bak
 .github/workflows/
+packaging/winlauncher/payload.zip
