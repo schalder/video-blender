@@ -1,10 +1,16 @@
 # -*- mode: python ; coding: utf-8 -*-
 # PyInstaller spec for Video Blender (macOS / Windows)
 
+import re
 import sys
 from pathlib import Path
 
 ROOT = Path(SPECPATH).resolve().parent
+
+# Single source of truth for the version: backend/blender.py → APP_VERSION
+APP_VERSION = re.search(
+    r'^APP_VERSION\s*=\s*"([^"]+)"', (ROOT / "backend" / "blender.py").read_text(), re.M
+).group(1)
 BIN = ROOT / "packaging" / "bin"
 FRONTEND = ROOT / "frontend"
 ICON_ICNS = ROOT / "packaging" / "icons" / "VideoBlender.icns"
@@ -46,6 +52,7 @@ hiddenimports = [
     "backend.sync",
     "backend.overlays",
     "backend.tuner",
+    "backend.audiotrim",
     "backend.fortune_engine",
     "backend.freq_validate",
 ]
@@ -108,8 +115,8 @@ if sys.platform == "darwin":
         info_plist={
             "CFBundleName": "Video Blender",
             "CFBundleDisplayName": "Video Blender",
-            "CFBundleShortVersionString": "1.0.16",
-            "CFBundleVersion": "1.0.16",
+            "CFBundleShortVersionString": APP_VERSION,
+            "CFBundleVersion": APP_VERSION,
             "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": "12.0",
             "NSAppleEventsUsageDescription": "Video Blender needs AppleEvents to open the file picker.",

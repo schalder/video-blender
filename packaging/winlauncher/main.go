@@ -19,7 +19,7 @@ var payload []byte
 
 const (
 	appFolder = "Video Blender"
-	marker    = ".vb-payload-1.0.16"
+	marker    = ".vb-payload-1.0.17"
 )
 
 func main() {

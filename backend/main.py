@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
 from pathlib import Path
@@ -18,8 +20,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from .blender import BlenderError, CancelToken, CancelledError, blend_to_length, probe
-from .tuner import list_presets, tune_music, tuned_output_path
+from .blender import APP_VERSION, BlenderError, CancelToken, CancelledError, blend_to_length, probe
+from .tuner import _probe_duration, list_presets, tune_music, tuned_output_path
+from .audiotrim import (
+    build_trimmed_wav,
+    parse_segments,
+    trim_summary,
+    waveform_peaks,
+)
 from .sync import SyncClipSpec, sync_generate, sync_output_path
 from . import license as license_mod
 from .paths import data_dir, frontend_dir, resource_root
@@ -61,7 +69,7 @@ session: dict[str, Optional[Path]] = {
     "sync_output": None,
 }
 
-app = FastAPI(title="Video Blender", version="1.0.16")
+app = FastAPI(title="Video Blender", version=APP_VERSION)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -304,6 +312,11 @@ def _resolve_clip(clip_id: str) -> Path:
 @app.get("/api/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "app": "Video Blender"}
+
+
+@app.get("/api/version")
+def app_version() -> dict[str, str]:
+    return {"version": APP_VERSION, "app": "Video Blender"}
 
 
 @app.get("/api/license")
@@ -858,6 +871,29 @@ async def upload_music(file: UploadFile = File(...)) -> dict[str, Any]:
     }
 
 
+peaks_cache: dict[str, dict[str, Any]] = {}
+
+
+@app.get("/api/music/{track_id}/peaks")
+def music_peaks(track_id: str, bins: int = 1200) -> dict[str, Any]:
+    """Waveform peaks for the Tune trim timeline (sync def → runs in a worker thread)."""
+    path = tracks.get(track_id)
+    if path is None or not path.is_file():
+        raise HTTPException(404, "Track not found. Upload again.")
+    key = f"{track_id}:{bins}"
+    cached = peaks_cache.get(key)
+    if cached:
+        return cached
+    try:
+        duration = _probe_duration(path)
+        peaks = waveform_peaks(path, duration, bins)
+    except BlenderError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    data = {"duration": round(duration, 3), "peaks": peaks}
+    peaks_cache[key] = data
+    return data
+
+
 @app.get("/api/music/{track_id}")
 async def music_preview(track_id: str) -> FileResponse:
     path = tracks.get(track_id)
@@ -888,6 +924,8 @@ async def tune(
     preset: str = Form(""),
     custom: str = Form(""),
     overlay_db: str = Form(""),
+    segments: str = Form(""),
+    fade_cuts: str = Form(""),
 ) -> dict[str, Any]:
     lic = license_mod.require_licensed()
     if not lic.get("licensed"):
@@ -899,6 +937,17 @@ async def tune(
     source = tracks.get(track_id)
     if source is None or not source.is_file():
         raise HTTPException(404, "Track not found. Upload again.")
+
+    # Optional trim: kept sections of the source (seconds). None = whole track.
+    trim_segs = None
+    source_len = 0.0
+    use_cut_fades = (fade_cuts or "").strip().lower() in {"1", "true", "yes", "on"}
+    if (segments or "").strip():
+        try:
+            source_len = _probe_duration(source)
+            trim_segs = parse_segments(segments, source_len)
+        except BlenderError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     preset_id = (preset or "").strip() or None
     custom_raw = (custom or "").strip() or None
@@ -941,6 +990,7 @@ async def tune(
                 os.nice(10)
             except OSError:
                 pass
+        trim_dir: Optional[str] = None
         try:
 
             def on_progress(pct: float, message: str) -> None:
@@ -948,13 +998,40 @@ async def tune(
                     return
                 _set_job(job_id, progress=round(pct, 1), message=message, status="running")
 
+            tune_source = source
+            tune_progress = on_progress
+            trim_info = None
+            if trim_segs:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                trim_dir = tempfile.mkdtemp(prefix="vbtrim_", dir=str(out_path.parent))
+                trimmed_wav = Path(trim_dir) / "trimmed.wav"
+                kept_len = build_trimmed_wav(
+                    source,
+                    trim_segs,
+                    trimmed_wav,
+                    duration=source_len,
+                    fades=use_cut_fades,
+                    on_progress=lambda pct, _l: on_progress(pct * 0.12, "Trimming music"),
+                    cancel=cancel,
+                )
+                trim_info = trim_summary(
+                    trim_segs,
+                    source_duration=source_len,
+                    kept_duration=kept_len,
+                    fades=use_cut_fades,
+                )
+                tune_source = trimmed_wav
+
+                def tune_progress(pct: float, message: str) -> None:
+                    on_progress(12 + pct * 0.88, message)
+
             result = tune_music(
-                source,
+                tune_source,
                 out_path,
                 preset_id=preset_id,
                 custom=custom_raw,
                 overlay_db=tone_db,
-                on_progress=on_progress,
+                on_progress=tune_progress,
                 cancel=cancel,
             )
             if cancel.cancelled:
@@ -970,6 +1047,8 @@ async def tune(
                 )
                 return
             result = dict(result)
+            if trim_info:
+                result["trim"] = trim_info
             session["music_output"] = out_path
             _set_job(
                 job_id,
@@ -1004,6 +1083,9 @@ async def tune(
                 _set_job(job_id, status="cancelled", message="Cancelled", error=None, output=None)
             else:
                 _set_job(job_id, status="error", message="Unexpected error", error=str(exc))
+        finally:
+            if trim_dir:
+                shutil.rmtree(trim_dir, ignore_errors=True)
 
     threading.Thread(target=worker, daemon=True, name=f"tune-{job_id}").start()
     return {"job_id": job_id, "output_name": out_path.name, "output_path": str(out_path)}

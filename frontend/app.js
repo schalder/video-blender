@@ -367,6 +367,24 @@
 
   void refreshLicense();
 
+  // Current app version (single source: backend APP_VERSION) → header badge
+  (async function loadAppVersion() {
+    const el = document.getElementById("app-version");
+    if (!el) return;
+    try {
+      const res = await fetch("/api/version");
+      const data = await res.json();
+      if (data && data.version) {
+        el.textContent = `v${data.version}`;
+        el.title = `Video Blender v${data.version}`;
+      } else {
+        el.hidden = true;
+      }
+    } catch (_err) {
+      el.hidden = true;
+    }
+  })();
+
   async function reveal(kind) {
     try {
       const res = await fetch(`/api/reveal/${kind}`, { method: "POST" });
@@ -488,6 +506,7 @@
     if (audioFadeEl) audioFadeEl.disabled = isBusy;
     const musicPick = document.getElementById("music-pick");
     if (musicPick) musicPick.disabled = isBusy;
+    if (window.__vbTrimRefresh) window.__vbTrimRefresh();
     syncActionButtons();
   }
 
@@ -1107,6 +1126,444 @@
     }
   }
 
+  // —— Tune: trim / cut editor (playhead, split, delete, undo / redo) ——
+  const TRIM_MIN = 0.3; // shortest kept section (seconds) — matches backend
+  const trimEl = document.getElementById("trim-editor");
+  const trimWave = document.getElementById("trim-wave");
+  const trimCanvas = document.getElementById("trim-canvas");
+  const trimInfo = document.getElementById("trim-info");
+  const trimFades = document.getElementById("trim-fades");
+  const trimKeys = document.getElementById("trim-keys");
+  const trimBtns = {
+    start: document.getElementById("trim-start"),
+    end: document.getElementById("trim-end"),
+    split: document.getElementById("trim-split"),
+    del: document.getElementById("trim-delete"),
+    undo: document.getElementById("trim-undo"),
+    redo: document.getElementById("trim-redo"),
+    reset: document.getElementById("trim-reset"),
+  };
+  const trim = {
+    trackId: null,
+    duration: 0,
+    peaks: null,
+    segs: [], // kept sections [[start, end], ...] — adjacent ones allowed (split markers)
+    sel: -1,
+    undo: [],
+    redo: [],
+    playhead: 0,
+    raf: 0,
+    dragging: false,
+  };
+  const trimIsMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
+  if (trimKeys) {
+    trimKeys.textContent = trimIsMac
+      ? "Shortcuts: Space play/pause · [ trim start · ] trim end · S split · Delete remove section · ← → move playhead (Shift = fine) · ⌘Z undo · ⇧⌘Z redo"
+      : "Shortcuts: Space play/pause · [ trim start · ] trim end · S split · Delete remove section · ← → move playhead (Shift = fine) · Ctrl+Z undo · Ctrl+Y redo";
+  }
+
+  function trimFull() {
+    return [[0, trim.duration]];
+  }
+  function trimSum(segs) {
+    return segs.reduce((n, [s, e]) => n + (e - s), 0);
+  }
+  function trimValid(segs) {
+    return segs.length > 0 && segs.every(([s, e]) => e - s >= TRIM_MIN);
+  }
+  function trimSnapshot() {
+    return JSON.stringify({ segs: trim.segs, sel: trim.sel });
+  }
+  function trimRestore(snap) {
+    const o = JSON.parse(snap);
+    trim.segs = o.segs;
+    trim.sel = o.sel;
+  }
+  function trimCommit(segs, sel) {
+    trim.undo.push(trimSnapshot());
+    if (trim.undo.length > 200) trim.undo.shift();
+    trim.redo = [];
+    trim.segs = segs;
+    trim.sel = sel;
+    trimUpdate();
+  }
+  function trimDoUndo() {
+    if (!trim.undo.length) return;
+    trim.redo.push(trimSnapshot());
+    trimRestore(trim.undo.pop());
+    trimUpdate();
+  }
+  function trimDoRedo() {
+    if (!trim.redo.length) return;
+    trim.undo.push(trimSnapshot());
+    trimRestore(trim.redo.pop());
+    trimUpdate();
+  }
+  function trimIsEdited() {
+    return !(
+      trim.segs.length === 1 &&
+      trim.segs[0][0] <= 0.02 &&
+      trim.segs[0][1] >= trim.duration - 0.02
+    );
+  }
+  // Kept sections with split-only boundaries merged (what actually gets sent / played)
+  function trimKept() {
+    const out = [];
+    trim.segs.forEach(([s, e]) => {
+      const last = out[out.length - 1];
+      if (last && s <= last[1] + 0.001) last[1] = Math.max(last[1], e);
+      else out.push([s, e]);
+    });
+    return out;
+  }
+  function trimSegAt(t) {
+    return trim.segs.findIndex(([s, e]) => t >= s && t < e);
+  }
+  function trimPreviewIsSource() {
+    if (!trim.trackId || !musicPreview) return false;
+    return (musicPreview.getAttribute("src") || "").includes(`/api/music/${trim.trackId}`);
+  }
+  function trimPlayhead() {
+    return trimPreviewIsSource() ? musicPreview.currentTime || 0 : trim.playhead;
+  }
+  function trimSeek(t) {
+    const clamped = Math.max(0, Math.min(trim.duration, t));
+    trim.playhead = clamped;
+    if (trimPreviewIsSource()) {
+      try {
+        musicPreview.currentTime = clamped;
+      } catch (_err) {
+        /* metadata not ready yet */
+      }
+    }
+    trimDraw();
+  }
+  function trimHint(msg) {
+    if (tuneHint) tuneHint.textContent = msg;
+  }
+  function fmtPrecise(t) {
+    const s = Math.max(0, t);
+    const m = Math.floor(s / 60);
+    const r = s - m * 60;
+    return `${m}:${r.toFixed(1).padStart(4, "0")}`;
+  }
+
+  function trimStartHere() {
+    const p = trimPlayhead();
+    const next = [];
+    trim.segs.forEach(([s, e]) => {
+      if (e <= p + 0.001) return;
+      next.push([Math.max(s, p), e]);
+    });
+    if (!trimValid(next)) return trimHint("Move the playhead earlier — too little would be left.");
+    if (JSON.stringify(next) === JSON.stringify(trim.segs)) return trimHint("Nothing before the playhead to remove.");
+    trimCommit(next, -1);
+  }
+  function trimEndHere() {
+    const p = trimPlayhead();
+    const next = [];
+    trim.segs.forEach(([s, e]) => {
+      if (s >= p - 0.001) return;
+      next.push([s, Math.min(e, p)]);
+    });
+    if (!trimValid(next)) return trimHint("Move the playhead later — too little would be left.");
+    if (JSON.stringify(next) === JSON.stringify(trim.segs)) return trimHint("Nothing after the playhead to remove.");
+    trimCommit(next, -1);
+  }
+  function trimSplit() {
+    const p = trimPlayhead();
+    const idx = trimSegAt(p);
+    if (idx < 0) return trimHint("Put the playhead inside a kept section to split.");
+    const [s, e] = trim.segs[idx];
+    if (p - s < TRIM_MIN || e - p < TRIM_MIN) return trimHint("Too close to the edge of the section to split.");
+    const next = trim.segs.slice();
+    next.splice(idx, 1, [s, p], [p, e]);
+    trimCommit(next, idx + 1);
+  }
+  function trimDelete() {
+    const idx = trim.sel >= 0 ? trim.sel : trimSegAt(trimPlayhead());
+    if (idx < 0 || idx >= trim.segs.length) {
+      return trimHint("Click a section (or put the playhead in it), then Delete.");
+    }
+    const next = trim.segs.filter((_, i) => i !== idx);
+    if (!trimValid(next)) {
+      return trimHint("Can't delete everything — use Split first, or Trim start/end here.");
+    }
+    trimCommit(next, -1);
+  }
+  function trimResetAll() {
+    if (!trimIsEdited() && trim.sel === -1) return;
+    trimCommit(trimFull(), -1);
+  }
+
+  function trimUpdate() {
+    if (!trimEl) return;
+    const ready = Boolean(trim.trackId) && !busy;
+    const edited = trimIsEdited();
+    Object.values(trimBtns).forEach((b) => {
+      if (b) b.disabled = !ready;
+    });
+    if (trimBtns.undo) trimBtns.undo.disabled = !ready || !trim.undo.length;
+    if (trimBtns.redo) trimBtns.redo.disabled = !ready || !trim.redo.length;
+    if (trimBtns.reset) trimBtns.reset.disabled = !ready || !edited;
+    if (trimFades) trimFades.disabled = busy;
+    trimDraw();
+  }
+  window.__vbTrimRefresh = trimUpdate;
+
+  function trimDraw() {
+    if (!trimCanvas || !trimWave || trimEl.hidden) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = trimWave.clientWidth;
+    const h = trimWave.clientHeight;
+    if (!w || !h) return;
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(h * dpr);
+    if (trimCanvas.width !== pw || trimCanvas.height !== ph) {
+      trimCanvas.width = pw;
+      trimCanvas.height = ph;
+    }
+    const ctx = trimCanvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const dur = trim.duration || 1;
+    const xOf = (t) => (t / dur) * w;
+    const mid = h / 2;
+    const maxBar = h - 16;
+    const peaks = trim.peaks;
+
+    // Selected section backdrop
+    if (trim.sel >= 0 && trim.segs[trim.sel]) {
+      const [s, e] = trim.segs[trim.sel];
+      ctx.fillStyle = "rgba(184, 224, 58, 0.12)";
+      ctx.fillRect(xOf(s), 0, Math.max(1, xOf(e) - xOf(s)), h);
+    }
+
+    // Waveform bars: kept = lime, removed = dim
+    const step = 3;
+    for (let x = 0; x < w; x += step) {
+      const t = ((x + step / 2) / w) * dur;
+      const idx = trimSegAt(t);
+      const peak = peaks ? peaks[Math.min(peaks.length - 1, Math.floor((x / w) * peaks.length))] : 0;
+      const bar = Math.max(1.5, peak * maxBar);
+      if (idx < 0) ctx.fillStyle = "rgba(238, 245, 239, 0.14)";
+      else if (idx === trim.sel) ctx.fillStyle = "#d6f26a";
+      else ctx.fillStyle = "rgba(184, 224, 58, 0.85)";
+      ctx.fillRect(x, mid - bar / 2, step - 1, bar);
+    }
+
+    // Removed-region veil + section boundaries
+    ctx.fillStyle = "rgba(0, 0, 0, 0.38)";
+    let cursor = 0;
+    trim.segs.forEach(([s, e]) => {
+      if (s > cursor + 0.001) ctx.fillRect(xOf(cursor), 0, xOf(s) - xOf(cursor), h);
+      cursor = Math.max(cursor, e);
+    });
+    if (cursor < dur - 0.001) ctx.fillRect(xOf(cursor), 0, w - xOf(cursor), h);
+
+    ctx.fillStyle = "rgba(224, 138, 85, 0.9)";
+    trim.segs.forEach(([s, e], i) => {
+      if (i > 0 || s > 0.02) ctx.fillRect(Math.round(xOf(s)), 0, 1.5, h);
+      if (i < trim.segs.length - 1 || e < dur - 0.02) ctx.fillRect(Math.round(xOf(e)) - 1, 0, 1.5, h);
+    });
+
+    // Playhead
+    const t = trimPlayhead();
+    trim.playhead = t;
+    const px = Math.max(1, Math.min(w - 1, xOf(t)));
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(px - 1, 0, 2, h);
+    ctx.beginPath();
+    ctx.moveTo(px - 5, 0);
+    ctx.lineTo(px + 5, 0);
+    ctx.lineTo(px, 7);
+    ctx.closePath();
+    ctx.fill();
+
+    if (trimInfo) {
+      const kept = trimSum(trim.segs);
+      const sections = trimKept().length;
+      const where = `${fmtPrecise(t)}`;
+      trimInfo.textContent = trimIsEdited()
+        ? `${where} · keeping ${fmtDuration(kept)} of ${fmtDuration(trim.duration)} · ${sections} section${sections > 1 ? "s" : ""}`
+        : `${where} · whole track ${fmtDuration(trim.duration)}`;
+    }
+  }
+
+  function trimFocusWave() {
+    if (trimWave) trimWave.focus({ preventScroll: true });
+  }
+  function trimAct(fn) {
+    return () => {
+      if (busy || !trim.trackId) return;
+      fn();
+      trimFocusWave();
+    };
+  }
+  if (trimBtns.start) trimBtns.start.addEventListener("click", trimAct(trimStartHere));
+  if (trimBtns.end) trimBtns.end.addEventListener("click", trimAct(trimEndHere));
+  if (trimBtns.split) trimBtns.split.addEventListener("click", trimAct(trimSplit));
+  if (trimBtns.del) trimBtns.del.addEventListener("click", trimAct(trimDelete));
+  if (trimBtns.undo) trimBtns.undo.addEventListener("click", trimAct(trimDoUndo));
+  if (trimBtns.redo) trimBtns.redo.addEventListener("click", trimAct(trimDoRedo));
+  if (trimBtns.reset) trimBtns.reset.addEventListener("click", trimAct(trimResetAll));
+
+  function trimTimeFromEvent(e) {
+    const r = trimWave.getBoundingClientRect();
+    const x = Math.min(Math.max(e.clientX - r.left, 0), r.width);
+    return (x / (r.width || 1)) * trim.duration;
+  }
+  if (trimWave) {
+    trimWave.addEventListener("pointerdown", (e) => {
+      if (!trim.trackId) return;
+      trim.dragging = true;
+      try {
+        trimWave.setPointerCapture(e.pointerId);
+      } catch (_err) {
+        /* ignore */
+      }
+      const t = trimTimeFromEvent(e);
+      trim.sel = trimSegAt(t);
+      trimSeek(t);
+      trimFocusWave();
+    });
+    trimWave.addEventListener("pointermove", (e) => {
+      if (!trim.dragging) return;
+      trimSeek(trimTimeFromEvent(e));
+    });
+    const endDrag = () => {
+      trim.dragging = false;
+    };
+    trimWave.addEventListener("pointerup", endDrag);
+    trimWave.addEventListener("pointercancel", endDrag);
+    if (typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(() => trimDraw()).observe(trimWave);
+    }
+  }
+
+  // Preview plays the edited version: jump over removed parts
+  function trimSkipGaps(wrap) {
+    if (!trimPreviewIsSource() || !trimIsEdited()) return;
+    const kept = trimKept();
+    const t = musicPreview.currentTime;
+    if (kept.some(([s, e]) => t >= s - 0.03 && t < e)) return;
+    const nxt = kept.find(([s]) => s > t);
+    if (nxt) {
+      musicPreview.currentTime = nxt[0];
+    } else if (wrap) {
+      musicPreview.currentTime = kept[0][0];
+    } else {
+      musicPreview.pause();
+      musicPreview.currentTime = kept[kept.length - 1][1];
+    }
+  }
+  function trimTick() {
+    trim.raf = 0;
+    trimSkipGaps(false);
+    trimDraw();
+    if (!musicPreview.paused && !musicPreview.ended) {
+      trim.raf = requestAnimationFrame(trimTick);
+    }
+  }
+  if (musicPreview) {
+    musicPreview.addEventListener("play", () => {
+      trimSkipGaps(true);
+      if (!trim.raf) trim.raf = requestAnimationFrame(trimTick);
+    });
+    ["pause", "ended", "seeked", "timeupdate", "loadedmetadata"].forEach((ev) =>
+      musicPreview.addEventListener(ev, () => trimDraw())
+    );
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (!trim.trackId || !modeTune || modeTune.hidden) return;
+    if (licenseGate && !licenseGate.hidden) return;
+    const el = e.target;
+    const tag = (el && el.tagName) || "";
+    const typing =
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      (el && el.isContentEditable) ||
+      (tag === "INPUT" && !["checkbox", "radio", "button", "range"].includes(el.type));
+    if (typing || busy) return;
+
+    const key = e.key;
+    const mod = e.metaKey || e.ctrlKey;
+    if (mod && !e.altKey && (key === "z" || key === "Z")) {
+      e.preventDefault();
+      if (e.shiftKey) trimDoRedo();
+      else trimDoUndo();
+      return;
+    }
+    if (mod && !e.altKey && (key === "y" || key === "Y")) {
+      e.preventDefault();
+      trimDoRedo();
+      return;
+    }
+    if (mod || e.altKey) return;
+
+    if (key === "Delete" || key === "Backspace") {
+      e.preventDefault();
+      trimDelete();
+    } else if (key === "s" || key === "S") {
+      e.preventDefault();
+      trimSplit();
+    } else if (key === "[") {
+      e.preventDefault();
+      trimStartHere();
+    } else if (key === "]") {
+      e.preventDefault();
+      trimEndHere();
+    } else if (key === " " || key === "Spacebar") {
+      if (tag === "AUDIO" || tag === "BUTTON" || tag === "INPUT" || tag === "A") return;
+      e.preventDefault();
+      if (!trimPreviewIsSource()) return;
+      if (musicPreview.paused) void musicPreview.play().catch(() => {});
+      else musicPreview.pause();
+    } else if (key === "ArrowLeft" || key === "ArrowRight") {
+      if (tag === "AUDIO") return;
+      e.preventDefault();
+      const step = e.shiftKey ? 0.1 : 1;
+      trimSeek(trimPlayhead() + (key === "ArrowRight" ? step : -step));
+    }
+  });
+
+  async function trimLoad(trackId, duration) {
+    trim.trackId = trackId;
+    trim.duration = Number(duration) || 0;
+    trim.peaks = null;
+    trim.segs = trimFull();
+    trim.sel = -1;
+    trim.undo = [];
+    trim.redo = [];
+    trim.playhead = 0;
+    if (trimEl) trimEl.hidden = false;
+    trimUpdate();
+    try {
+      const res = await fetch(`/api/music/${trackId}/peaks?bins=1200`);
+      const data = await res.json().catch(() => ({}));
+      if (trim.trackId !== trackId) return;
+      if (res.ok && Array.isArray(data.peaks)) trim.peaks = data.peaks;
+    } catch (err) {
+      console.error(err);
+    }
+    trimDraw();
+  }
+
+  function trimClear() {
+    trim.trackId = null;
+    trim.duration = 0;
+    trim.peaks = null;
+    trim.segs = [];
+    trim.sel = -1;
+    trim.undo = [];
+    trim.redo = [];
+    trim.playhead = 0;
+    if (trimFades) trimFades.checked = false;
+    if (trimEl) trimEl.hidden = true;
+  }
+
   async function uploadMusicFile(file) {
     if (!file) return;
     if (tuneHint) tuneHint.textContent = "Loading music…";
@@ -1125,7 +1582,8 @@
       musicDropTitle.title = data.filename || "";
       musicDropMeta.textContent = `${fmtDuration(data.duration)} · imported · ready to tune`;
       setMusicPreview(`/api/music/${data.track_id}`, `Source · ${fmtDuration(data.duration)}`);
-      if (tuneHint) tuneHint.textContent = "Choose a frequency and tune";
+      void trimLoad(data.track_id, data.duration);
+      if (tuneHint) tuneHint.textContent = "Choose a frequency and tune — or trim the music first";
       syncActionButtons();
       setBusy(false);
     } catch (err) {
@@ -1247,6 +1705,14 @@
           ]);
           rows.push(["Binaural", r.binaural_hz ? `${r.binaural_hz} Hz` : "—"]);
         }
+        if (r.trim) {
+          const n = (r.trim.sections || []).length;
+          rows.push([
+            "Trim",
+            `Kept ${fmtDuration(r.trim.kept_duration)} of ${fmtDuration(r.trim.source_duration)} · ${n} section${n === 1 ? "" : "s"}`,
+          ]);
+          rows.push(["Fade at cuts", r.trim.fades ? "On" : "Off"]);
+        }
         rows.push(["Length", fmtDuration(r.duration)]);
         rows.push(["Time taken", tuneCookLabel()]);
         fillResult(tuneResult, rows);
@@ -1330,6 +1796,7 @@
       tunePresetsEl.querySelectorAll(".is-active").forEach((el) => el.classList.remove("is-active"));
     }
     setMusicPreview("", "");
+    trimClear();
     if (tuneHint) tuneHint.textContent = "Choose a music file to begin";
     syncActionButtons();
   }
@@ -1396,6 +1863,13 @@
       body.append("track_id", window.__vbTrackId);
       body.append("preset", presetVal);
       body.append("custom", customVal);
+      if (trim.trackId === window.__vbTrackId && trimIsEdited()) {
+        body.append(
+          "segments",
+          JSON.stringify(trimKept().map(([s, e]) => [Number(s.toFixed(3)), Number(e.toFixed(3))]))
+        );
+        body.append("fade_cuts", trimFades && trimFades.checked ? "1" : "0");
+      }
       const overlayDbEl = document.getElementById("fortune-overlay-db");
       const fortuneField = document.getElementById("fortune-overlay-field");
       if (overlayDbEl && fortuneField && !fortuneField.hidden) {

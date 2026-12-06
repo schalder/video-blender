@@ -10,7 +10,7 @@
       href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&family=Sora:wght@400;500;600&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/styles.css?v=fortune15" />
+    <link rel="stylesheet" href="/styles.css?v=trim17" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
@@ -42,7 +42,10 @@
     <div class="app">
       <header class="brand">
         <h1 class="mark">Video Blender</h1>
-        <p class="license-chip" id="license-chip" hidden>Licensed</p>
+        <div class="brand-meta">
+          <p class="license-chip" id="license-chip" hidden>Licensed</p>
+          <span class="app-version" id="app-version" title="Installed app version" aria-label="App version">v…</span>
+        </div>
         <nav class="mode-tabs" role="tablist" aria-label="Workspace">
           <button type="button" class="mode-tab is-active" role="tab" aria-selected="true" data-mode="long" id="tab-long">
             Long video
@@ -278,6 +281,32 @@
               </p>
             </div>
           </div>
+
+          <div class="trim" id="trim-editor" hidden>
+            <div class="trim-head">
+              <span class="trim-title">Trim music</span>
+              <span class="trim-info" id="trim-info">Whole track</span>
+            </div>
+            <div class="trim-wave" id="trim-wave" tabindex="0" aria-label="Music timeline: click to move the playhead">
+              <canvas id="trim-canvas"></canvas>
+            </div>
+            <div class="trim-tools">
+              <button type="button" class="btn ghost sm" id="trim-start" title="Remove everything before the playhead  ( [ )">Trim start here</button>
+              <button type="button" class="btn ghost sm" id="trim-end" title="Remove everything after the playhead  ( ] )">Trim end here</button>
+              <button type="button" class="btn ghost sm" id="trim-split" title="Split at the playhead  ( S )">Split</button>
+              <button type="button" class="btn ghost sm" id="trim-delete" title="Delete the selected section  ( Delete )">Delete</button>
+              <span class="trim-tools-gap" aria-hidden="true"></span>
+              <button type="button" class="btn ghost sm" id="trim-undo" title="Undo" aria-label="Undo">Undo</button>
+              <button type="button" class="btn ghost sm" id="trim-redo" title="Redo" aria-label="Redo">Redo</button>
+              <button type="button" class="btn ghost sm" id="trim-reset" title="Bring the whole track back">Reset trim</button>
+            </div>
+            <label class="trim-check">
+              <input type="checkbox" id="trim-fades" />
+              <span>Fade at the cuts <em>(short smooth fade where music is trimmed or joined)</em></span>
+            </label>
+            <p class="trim-keys" id="trim-keys"></p>
+          </div>
+
           <div class="preview-footer">
             <p class="preview-caption" id="music-preview-caption">No music loaded</p>
             <div class="finder-grid">
@@ -412,6 +441,6 @@
         </section>
       </div>
     </div>
-    <script src="/app.js?v=fortune15"></script>
+    <script src="/app.js?v=trim17"></script>
   </body>
 </html>

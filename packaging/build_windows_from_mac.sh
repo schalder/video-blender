@@ -3,7 +3,16 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-VERSION="${VERSION:-1.0.1}"
+# Default to the app's own version (backend/blender.py → APP_VERSION)
+VERSION="${VERSION:-$(sed -n 's/^APP_VERSION = "\([^"]*\)".*/\1/p' backend/blender.py)}"
+
+# Keep the Windows extractor marker in step with the version so installs re-extract
+python3 - "$ROOT/packaging/winlauncher/main.go" "$VERSION" <<'PY'
+import re, sys
+path, version = sys.argv[1:3]
+text = open(path).read()
+open(path, "w").write(re.sub(r'\.vb-payload-[0-9.]+', '.vb-payload-' + version, text))
+PY
 STAGE="${TMPDIR:-/tmp}/video-blender-win-build"
 DIST="$ROOT/dist"
 EXE="$DIST/Video-Blender-${VERSION}-windows-x64.exe"

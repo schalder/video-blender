@@ -37,7 +37,7 @@ NICE_DELTA = 12
 IS_WIN = sys.platform == "win32"
 
 APP_NAME = "Video Blender"
-APP_VERSION = "1.0.16"
+APP_VERSION = "1.0.17"  # single source of truth: UI badge, specs and build scripts read this
 APP_META_ENCODER = f"{APP_NAME} {APP_VERSION}"
 
 LOOP_MODES = ("blend", "pingpong")

@@ -3,7 +3,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="${VERSION:-1.0.3}"
+# Default to the app's own version (backend/blender.py → APP_VERSION)
+VERSION="${VERSION:-$(sed -n 's/^APP_VERSION = "\([^"]*\)".*/\1/p' backend/blender.py)}"
 DIST="$ROOT/dist"
 STAGE="$DIST/dmg-stage"
 DMG="$DIST/Video-Blender-${VERSION}-mac-arm64.dmg"
